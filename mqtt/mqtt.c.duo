@@ -1,0 +1,224 @@
+/*******************************************************************************
+ * Copyright (c) 2012, 2025 IBM Corp., Ian Craggs
+ *
+ * All rights reserved. This program and the accompanying materials
+ * are made available under the terms of the Eclipse Public License v2.0
+ * and Eclipse Distribution License v1.0 which accompany this distribution.
+ *
+ * The Eclipse Public License is available at
+ *   https://www.eclipse.org/legal/epl-2.0/
+ * and the Eclipse Distribution License is available at
+ *   http://www.eclipse.org/org/documents/edl-v10.php.
+ *
+ * Contributors:
+ *    Ian Craggs - initial contribution
+ *******************************************************************************/
+
+#include "mqtt.h"
+
+#define PUBLISH_INTERVAL_MS 100 // 每发布一个点位后的间隔（毫秒）
+/**
+ * @brief 计算生成 JSON 字符串所需的最大字节数。
+ */
+size_t calculate_json_size(Point *point_head)
+{
+    if (point_head == NULL) {
+        return 0;
+    }
+
+    int    count   = 0;
+    Point *current = point_head;
+    while (current != NULL) {
+        count++;
+        current = current->next;
+    }
+
+    // 估算公式: 固定部分 (约13) + (点位数量 * 每个点位平均大小) + 安全冗余 (256字节)
+    return 13 + (count * AVERAGE_POINT_SIZE) + 256;
+}
+
+/**
+ * @brief 持续循环发布 Point 链表中的数据，使用动态内存分配。
+ * @param client 已连接的 MQTT 客户端。
+ * @param point_head 点位链表的头指针。
+ * @param topic 发布的主题。
+ * @return int MQTTCLIENT_SUCCESS 或失败错误码。
+ */
+int publish_message(MQTTClient client, Point *point_head, const char *topic)
+{
+    if (!client || !point_head || !topic || topic[0] == '\0' || strcmp(topic, "NULL") == 0) {
+        fprintf(stderr, "Error: Invalid client, point list, or topic.\n");
+        return -1;
+    }
+
+    // 动态分配的 payload 指针
+    char *payload = NULL;
+    int   rc      = MQTTCLIENT_SUCCESS;
+
+    while (1) {
+        // 1. 计算所需内存并动态分配
+        size_t required_size = calculate_json_size(point_head);
+
+        // 检查是否需要分配内存（仅在必要时）
+        if (required_size == 0) {
+            fprintf(stdout, "Warning: Point list is empty. Skipping publish cycle.\n");
+            // 如果链表为空，跳过发布，等待下一个周期
+            // sleep(1);
+            break;
+        }
+
+        payload = (char *)malloc(required_size);
+        if (payload == NULL) {
+            perror("Failed to allocate memory for JSON payload");
+            // 内存分配失败，返回错误，触发外部重连
+            return MQTTCLIENT_FAILURE;
+        }
+
+        // 2. 构造 JSON 字符串
+        Point *current_point = point_head;
+        int    offset        = 0;
+
+        // JSON 构造开始: {"values": [
+        offset = snprintf(payload, required_size, "{\"values\": [");
+
+        // 遍历点位链表
+        while (current_point != NULL) {
+            char temp_val[16];
+
+            // 构造值字符串: 230.5
+            snprintf(temp_val, sizeof(temp_val), "%.1f", (float)current_point->value);
+
+            // 检查剩余空间是否足够容纳值和分隔符
+            if (offset + strlen(temp_val) + 3 >= required_size) {
+                fprintf(stderr, "Error: JSON buffer overflow offset = %d,strlen(temp_val) = %ld, required_size = %ld.\n", offset, strlen(temp_val), required_size);
+                break;
+            }
+
+            // 如果不是链表的第一个元素，添加逗号分隔符
+            if (current_point != point_head) {
+                offset += snprintf(payload + offset, required_size - offset, ", ");
+            }
+
+            // 追加值到 payload
+            offset += snprintf(payload + offset, required_size - offset, "%s", temp_val);
+
+            current_point = current_point->next;
+            // usleep(4 * 10); // 转换为微秒
+        }
+
+        // JSON 构造结束: ]}
+        if (offset < required_size) {
+            snprintf(payload + offset, required_size - offset, "]}");
+        }
+
+        // 3. MQTT 发布
+        MQTTClient_message       pubmsg = MQTTClient_message_initializer;
+        MQTTClient_deliveryToken token;
+
+        pubmsg.payload    = (void *)payload;
+        pubmsg.payloadlen = (int)strlen(payload);
+        pubmsg.qos        = QOS;
+        pubmsg.retained   = 0;
+
+        // printf("Publishing Topic: %s, Payload Size: %d, Allocated Size: %zu\n", topic, pubmsg.payloadlen, required_size);
+
+        // 检查连接状态
+        if (!MQTTClient_isConnected(client)) {
+            rc = MQTTCLIENT_FAILURE;
+        } else if ((rc = MQTTClient_publishMessage(client, topic, &pubmsg, &token)) == MQTTCLIENT_SUCCESS) {
+            // 发布失败
+        } else if (MQTTClient_waitForCompletion(client, token, TIMEOUT) != MQTTCLIENT_SUCCESS) {
+            // 等待交付失败
+            rc = MQTTCLIENT_FAILURE;
+        }
+
+        // 4. 清理和检查
+        free(payload); // 必须释放内存
+        payload = NULL;
+
+        if (rc != MQTTCLIENT_SUCCESS) {
+            // fprintf(stderr, "Publish cycle failed (RC: %d). Exiting publish loop to reconnect.\n", rc);
+            return rc; // 返回错误，触发外部重连
+        }
+
+        // 5. 等待下一次发布周期
+        usleep(990 * 1000); // 转换为微秒
+    }
+
+    return rc; // 理论上不会执行到这里
+}
+volatile MQTTClient_deliveryToken deliveredtoken;
+void                              delivered(void *context, MQTTClient_deliveryToken dt)
+{
+    // printf("Message with token value %d delivery confirmed\n", dt);
+    deliveredtoken = dt;
+}
+int msgarrvd(void *context, char *topicName, int topicLen, MQTTClient_message *message)
+{
+    int   i;
+    char *payloadptr;
+    printf("Message arrived\n");
+    printf("     topic: %s\n", topicName);
+    printf("   message: ");
+    payloadptr = message->payload;
+    for (i = 0; i < message->payloadlen; i++) {
+        putchar(*payloadptr++);
+    }
+    putchar('\n');
+    MQTTClient_freeMessage(&message);
+    MQTTClient_free(topicName);
+    return 1;
+}
+void connlost(void *context, char *cause)
+{
+    // printf("\nConnection lost\n");
+    // printf("     cause: %s\n", cause);
+}
+void *mqtt_example(void *parameter)
+{
+    char                      topic[125];
+    MQTTClient                client;
+    MQTTClient_connectOptions conn_opts = MQTTClient_connectOptions_initializer;
+    Channel                  *Channel_1 = (Channel *)parameter;
+    int                       rc;
+
+    snprintf(topic, sizeof(topic), "%s_%d", Channel_1->mount_table, Channel_1->code);
+    // ... (初始化检查和 MQTTClient_create 保持不变) ...
+    if ((rc = MQTTClient_create(&client, ADDRESS, topic,
+                                MQTTCLIENT_PERSISTENCE_NONE, NULL)) != MQTTCLIENT_SUCCESS) {
+        printf("Failed to connect, return code %d. Retrying in 5 seconds...\n", rc);
+    }
+    while (1) {
+
+        // 1. 尝试连接
+        conn_opts.connectTimeout    = 30;
+        conn_opts.retryInterval     = 500;
+        conn_opts.keepAliveInterval = 20;
+        conn_opts.cleansession      = 1;
+        MQTTClient_setCallbacks(client, NULL, connlost, msgarrvd, delivered);
+        if ((rc = MQTTClient_connect(client, &conn_opts)) != MQTTCLIENT_SUCCESS) {
+            printf("mqtt Failed to connect, return code %d ID = %s\n", rc, topic);
+            sleep(5);
+            continue; // 跳到下一次循环，尝试重连
+            exit(EXIT_FAILURE);
+        }
+        printf("MQTT Client connected successfully. Starting %s publish loop...\n", topic);
+
+        // 2. 连接成功：进入无限循环的发布函数
+        rc = publish_message(client, Channel_1->points_head, topic);
+
+        // 3. 发布函数退出（rc != 0）：断开连接，准备重连
+        printf("%s Publish message failed (RC: %d). Disconnecting and retrying...\n", topic, rc);
+
+        // 断开连接
+        if (MQTTClient_disconnect(client, 10000) != MQTTCLIENT_SUCCESS)
+            printf("Failed to gracefully disconnect.\n");
+
+        // 短暂等待后，外部 while(1) 循环将尝试重新连接
+        sleep(2);
+    }
+
+    MQTTClient_destroy(&client);
+
+    return NULL;
+}
